@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.12
+
+- **Fixed: a mounted speech provider rejected every transcript.** The audio pipeline did ask
+  ffmpeg for 16 kHz mono PCM16, but ffmpeg's WAV muxer writes a `LIST`/`INFO` chunk between
+  `fmt ` and `data` and streams placeholder sizes on a pipe. The harness validates a
+  canonical 44-byte header (`data` at offset 36, real RIFF/data lengths) and refused the
+  clip with "Audio must be a canonical 16 kHz mono PCM16 WAV recording", so `transcript`
+  never worked with a real provider — the repo's fake provider accepts any bytes, which is
+  why `test/verify.mjs` stayed green. `grabAudioWav` now rebuilds the header (`canonicalWav`)
+  and the tests assert the header a provider actually receives.
+
 ## 0.4.0
 
 - **New: `region` re-read.** `read_video { path, at: 1.2, region: [x, y, w, h] }` decodes one

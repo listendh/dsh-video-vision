@@ -19,7 +19,7 @@ import { copyFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { findFfmpeg, run } from '../lib/media.js';
+import { canonicalWav, findFfmpeg, grabAudioWav, run } from '../lib/media.js';
 
 const pluginDir = dirname(fileURLToPath(new URL('../index.js', import.meta.url)));
 const argv = process.argv.slice(2);
@@ -387,6 +387,20 @@ function assertProjection(value, blocks) {
 
 await ensureClips();
 
+// ffmpeg's own pipe output is not canonical: it writes a LIST/INFO chunk after fmt and
+// placeholder sizes. grabAudioWav has to hand back a header a speech provider accepts,
+// and canonicalizing twice must not change anything.
+const rawAudio = await run(ffmpeg.command, [
+  '-hide_banner', '-nostdin', '-loglevel', 'error',
+  '-i', join(workDir, 'sample.mp4'),
+  '-vn', '-sn', '-dn', '-t', '30', '-ac', '1', '-ar', '16000',
+  '-acodec', 'pcm_s16le', '-f', 'wav', 'pipe:1',
+], { timeoutMs: 60_000 });
+assert.notEqual(rawAudio.stdout.toString('ascii', 36, 40), 'data', 'raw ffmpeg output carries a LIST chunk');
+const wav = Buffer.from(await grabAudioWav(ffmpeg, join(workDir, 'sample.mp4'), { maxSeconds: 30 }));
+assert.equal(wav.toString('ascii', 36, 40), 'data', 'grabAudioWav returns a canonical data chunk');
+assert.deepEqual(Buffer.from(canonicalWav(wav)), wav, 'canonicalizing a canonical WAV changes nothing');
+
 const report = [];
 const TEST_CONFIG = { defaultFrames: 6, maxFrames: 12, maxFrameWidth: 512 };
 const scenario = async (label, args, check, config = TEST_CONFIG) => {
@@ -563,15 +577,36 @@ const noProvider = install({ speech: { snapshot: () => ({ providers: [], selecti
 const degraded = await callTool(noProvider.definition, { path: 'sample.mp4', frames: 1 }, workDir);
 assert.match(degraded.value.transcriptNote, /no speech-to-text (provider|service is mounted)/u);
 
+// The harness speech provider only accepts a canonical 16 kHz mono PCM16 WAV, and its
+// validator rejects the LIST chunk ffmpeg writes on a pipe. Keep the bytes the provider
+// would have received so the header can be checked here, without a provider installed.
+let providerAudio;
 const ready = install({
   speech: {
     snapshot: () => ({ providers: [{ id: 'local' }], selection: { providerId: 'local', language: 'zh' } }),
-    resolve: ({ audio, language }) => ({ audio, language }),
+    resolve: ({ audio, language }) => {
+      providerAudio = audio;
+      return { audio, language };
+    },
     transcribe: async () => ({ text: '这是一段测试音轨', audioSeconds: 6, inferenceSeconds: 0.2 }),
   },
 });
 const transcribed = await callTool(ready.definition, { path: 'sample.mp4', frames: 1 }, workDir);
 assert.equal(transcribed.value.transcript.text, '这是一段测试音轨');
+assert.ok(providerAudio !== undefined, 'the provider received audio');
+providerAudio = Buffer.from(providerAudio);
+assert.equal(providerAudio.toString('ascii', 0, 4), 'RIFF');
+assert.equal(providerAudio.toString('ascii', 8, 12), 'WAVE');
+assert.equal(providerAudio.toString('ascii', 12, 16), 'fmt ');
+assert.equal(providerAudio.readUInt32LE(16), 16, 'fmt chunk is 16 bytes, no extension');
+assert.equal(providerAudio.readUInt16LE(20), 1, 'PCM');
+assert.equal(providerAudio.readUInt16LE(22), 1, 'mono');
+assert.equal(providerAudio.readUInt32LE(24), 16000, '16 kHz');
+assert.equal(providerAudio.readUInt16LE(34), 16, '16-bit samples');
+assert.equal(providerAudio.toString('ascii', 36, 40), 'data', 'data chunk starts at 36, not after a LIST chunk');
+assert.equal(providerAudio.readUInt32LE(4), providerAudio.length - 8, 'RIFF size covers the whole file');
+assert.equal(providerAudio.readUInt32LE(40), providerAudio.length - 44, 'data size covers every sample');
+assert.equal((providerAudio.length - 44) % 2, 0, 'sample bytes are even');
 assert.equal(transcribed.value.transcriptNote, undefined);
 assert.match(transcribed.blocks.at(-1).text, /<transcript language="zh">/u);
 
